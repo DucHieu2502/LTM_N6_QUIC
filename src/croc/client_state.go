@@ -2,9 +2,9 @@ package croc
 
 import (
 	"context"
-	"net"
 
 	"github.com/schollz/croc/v11/src/comm"
+	"github.com/schollz/croc/v11/src/transport"
 	"github.com/schollz/progressbar/v3"
 )
 
@@ -128,7 +128,7 @@ func (c *Client) connectionsSnapshot() []*comm.Comm {
 	return connections
 }
 
-func (c *Client) replaceDataConnections(raw []net.Conn) {
+func (c *Client) replaceDataConnections(raw []transport.Conn) {
 	c.connectionsMu.Lock()
 	defer c.connectionsMu.Unlock()
 	need := len(raw) + 1

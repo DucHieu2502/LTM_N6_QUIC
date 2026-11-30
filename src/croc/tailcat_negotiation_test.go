@@ -15,6 +15,7 @@ import (
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/tailcattransport"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 type preparingTailcatTransport struct {
@@ -52,7 +53,7 @@ func TestTailcatPAKEFeaturesAndCompatibility(t *testing.T) {
 	senderLarge := &Client{Options: Options{IsSender: true, Transport: TransportAuto}, tailcat: tailcatClientState{transport: provider}}
 	senderLarge.tailcat.transferBytes.Store(autoTailcatThresholdBytes)
 	largeFeatures := senderLarge.pakeFeatures()
-	if !supportsFeature(largeFeatures, tailcatFeature) || supportsFeature(largeFeatures, tailcatRequiredFeature) {
+	if !supportsFeature(largeFeatures, tailcatFeature) || !supportsFeature(largeFeatures, tailcatRequiredFeature) {
 		t.Fatalf("large sender auto features = %v", largeFeatures)
 	}
 	strict := (&Client{Options: Options{IsSender: true, Transport: TransportDERP}, tailcat: tailcatClientState{transport: provider}}).pakeFeatures()
@@ -255,10 +256,12 @@ func TestTailcatOfferMustBeEncrypted(t *testing.T) {
 
 func TestInstallTailcatBundleInstallsEveryStreamAndCleansOnce(t *testing.T) {
 	const streams = 3
-	connections := make([]net.Conn, streams)
-	peers := make([]net.Conn, streams)
+	connections := make([]transport.Conn, streams)
+	peers := make([]transport.Conn, streams)
 	for i := range connections {
-		connections[i], peers[i] = net.Pipe()
+		c1, c2 := net.Pipe()
+		connections[i] = transport.WrapNetConn(c1)
+		peers[i] = transport.WrapNetConn(c2)
 		defer peers[i].Close()
 	}
 	var cleanupCalls atomic.Int32
@@ -327,11 +330,11 @@ func TestNegotiatedTailcatSenderSelectsAndInstallsEveryStream(t *testing.T) {
 		tailcat: tailcatClientState{transport: provider, peerCapable: true},
 	}
 	client.tailcat.transferBytes.Store(autoTailcatThresholdBytes)
-	client.setConnection(0, comm.New(controlLocal))
+	client.setConnection(0, comm.New(transport.WrapNetConn(controlLocal)))
 	attempt := newTailcatTestAttempt(client.connection(0))
 	peerResult := make(chan error, 1)
 	go func() {
-		peer := comm.New(controlPeer)
+		peer := comm.New(transport.WrapNetConn(controlPeer))
 		payload, err := peer.Receive()
 		if err != nil {
 			peerResult <- err
@@ -394,11 +397,11 @@ func TestTailcatReceiverRequestsCoordinatedRelayFallback(t *testing.T) {
 		stop:    newStop(context.Background()),
 		tailcat: tailcatClientState{transport: provider, peerCapable: true},
 	}
-	client.setConnection(0, comm.New(controlLocal))
+	client.setConnection(0, comm.New(transport.WrapNetConn(controlLocal)))
 	attempt := newTailcatTestAttempt(client.connection(0))
 	statusResult := make(chan message.Message, 1)
 	go func() {
-		payload, err := comm.New(controlPeer).Receive()
+		payload, err := comm.New(transport.WrapNetConn(controlPeer)).Receive()
 		if err != nil {
 			statusResult <- message.Message{Message: err.Error()}
 			return

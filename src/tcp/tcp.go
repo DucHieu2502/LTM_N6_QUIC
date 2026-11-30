@@ -20,6 +20,7 @@ import (
 	"github.com/schollz/croc/v11/src/crypt"
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/redact"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 type server struct {
@@ -32,6 +33,7 @@ type server struct {
 	roomProtocol func(RoomProtocol)
 	rooms        roomMap
 	started      chan struct{}
+	transport    transport.Transport
 
 	maxPendingHandshakes          int
 	maxPendingHandshakesPerSource int
@@ -47,8 +49,6 @@ type server struct {
 	admissionLimits               *admissionLimiter
 	fastAdmission                 *RelayCapabilitySet
 
-	// stopRoomCleanup chan struct{}
-	// replaced by stop ctx.go
 	*stop
 }
 
@@ -81,9 +81,9 @@ type handshakeResult struct {
 
 const pingRoom = "pinglkasjdlfjsaldjf"
 
-// newDefaultServer initializes a new server, with some default configuration options
 func newDefaultServer() *server {
 	s := new(server)
+	s.transport = transport.DefaultTCP
 	s.maxPendingHandshakes = DEFAULT_MAX_PENDING_HANDSHAKES
 	s.maxPendingHandshakesPerSource = DEFAULT_MAX_PENDING_HANDSHAKES_PER_SOURCE
 	s.firstMessageTimeout = DEFAULT_FIRST_MESSAGE_TIMEOUT
@@ -96,14 +96,21 @@ func newDefaultServer() *server {
 	s.joinLimitWindow = DEFAULT_JOIN_LIMIT_WINDOW
 	s.debugLevel = DEFAULT_LOG_LEVEL
 	s.started = make(chan struct{})
-	// s.stopRoomCleanup = make(chan struct{}) replaced by stop
 	s.stop = newStop(context.Background())
 	return s
 }
 
-// admitToRoom atomically creates a waiting room, joins an existing waiting
-// room, or reports that an existing room is already full. When creating a room
-// at capacity, it removes the oldest waiting room before inserting the new one.
+// WithTransport overrides the underlying transport used to listen for incoming relay connections.
+func WithTransport(t transport.Transport) serverOptsFunc {
+	return func(s *server) error {
+		if t == nil {
+			return errors.New("transport must not be nil")
+		}
+		s.transport = t
+		return nil
+	}
+}
+
 func (s *server) admitToRoom(room string, c *comm.Comm) roomAdmission {
 	s.rooms.Lock()
 	defer s.rooms.Unlock()
@@ -149,7 +156,6 @@ func (s *server) admitToRoom(room string, c *comm.Comm) roomAdmission {
 	return result
 }
 
-// RunWithOptionsAsync asynchronously starts a TCP listener.
 func RunWithOptionsAsync(host, port, password string, opts ...serverOptsFunc) error {
 	s := newDefaultServer()
 	s.host = host
@@ -164,10 +170,14 @@ func RunWithOptionsAsync(host, port, password string, opts ...serverOptsFunc) er
 	return s.start()
 }
 
-// RunWithListener serves an already-bound TCP listener until it stops or its
-// configured context is cancelled. It takes ownership of listener, including
-// closing it if configuration fails.
 func RunWithListener(listener net.Listener, password string, opts ...serverOptsFunc) error {
+	if listener == nil {
+		return errors.New("relay listener must not be nil")
+	}
+	return RunWithTransportListener(transport.WrapNetListener(listener), password, opts...)
+}
+
+func RunWithTransportListener(listener transport.Listener, password string, opts ...serverOptsFunc) error {
 	if listener == nil {
 		return errors.New("relay listener must not be nil")
 	}
@@ -183,7 +193,6 @@ func RunWithListener(listener net.Listener, password string, opts ...serverOptsF
 	return s.startWithListener(listener)
 }
 
-// Run starts a tcp listener, run async
 func Run(debugLevel, host, port, password string, banner ...string) (err error) {
 	return RunWithOptionsAsync(host, port, password, WithBanner(banner...), WithLogLevel(debugLevel))
 }
@@ -192,7 +201,7 @@ func (s *server) start() (err error) {
 	return s.startWithListener(nil)
 }
 
-func (s *server) startWithListener(listener net.Listener) (err error) {
+func (s *server) startWithListener(listener transport.Listener) (err error) {
 	log.SetLevel(s.debugLevel)
 	log.Debug("starting relay with configured authentication")
 
@@ -205,7 +214,6 @@ func (s *server) startWithListener(listener net.Listener) (err error) {
 	s.stop.wg.Go(func() {
 		s.deleteOldRooms()
 	})
-	// defer s.stopRoomDeletion()
 	defer func() {
 		s.stop.Cancel()
 		if s.stop.gui {
@@ -226,7 +234,11 @@ func (s *server) startWithListener(listener net.Listener) (err error) {
 }
 
 func (s *server) run() (err error) {
+	isQUIC := s.transport != nil && s.transport.Name() == "quic"
 	network := "tcp"
+	if isQUIC {
+		network = "udp"
+	}
 	addr := net.JoinHostPort(s.host, s.port)
 	if s.host != "" {
 		ip := net.ParseIP(s.host)
@@ -240,31 +252,36 @@ func (s *server) run() (err error) {
 		}
 		addr = net.JoinHostPort(ip.String(), s.port)
 		if ip.To4() != nil {
-			network = "tcp4"
+			if isQUIC {
+				network = "udp4"
+			} else {
+				network = "tcp4"
+			}
 		} else {
-			network = "tcp6"
+			if isQUIC {
+				network = "udp6"
+			} else {
+				network = "tcp6"
+			}
 		}
-
 	}
-	log.Infof("starting TCP server on %s", addr)
-	lc := net.ListenConfig{}
-	listener, err := lc.Listen(s.stop.ctx, network, addr)
+	log.Infof("starting %s server on %s", strings.ToUpper(network), addr)
+	listener, err := s.transport.ListenContext(s.stop.ctx, network, addr)
 	if err != nil {
 		return fmt.Errorf("error listening on %s: %w", addr, err)
 	}
 	return s.serve(listener)
 }
 
-func (s *server) serve(listener net.Listener) error {
+func (s *server) serve(listener transport.Listener) error {
 	addr := listener.Addr().String()
 	s.stop.setServer(listener)
 	defer listener.Close()
 	stopClose := context.AfterFunc(s.stop.ctx, func() { listener.Close() })
 	defer stopClose()
 	close(s.started)
-	log.Debugf("started TCP server on %s", addr)
+	log.Debugf("started relay server on %s", addr)
 
-	// spawn a new goroutine whenever a client connects
 	for {
 		connection, err := listener.Accept()
 		if err != nil {
@@ -288,7 +305,7 @@ func (s *server) serve(listener net.Listener) error {
 			firstMessageDeadline = handshakeDeadline
 		}
 		s.stop.wg.Add(1)
-		go func(connection net.Conn, handshakeDeadline, firstMessageDeadline time.Time, releaseHandshake func()) {
+		go func(connection transport.Conn, handshakeDeadline, firstMessageDeadline time.Time, releaseHandshake func()) {
 			defer s.stop.wg.Done()
 			defer releaseHandshake()
 			stopCloseOnCancel := context.AfterFunc(s.stop.ctx, func() {
@@ -329,7 +346,6 @@ func (s *server) serve(listener net.Listener) error {
 			ticker := time.NewTicker(1 * time.Second)
 			defer ticker.Stop()
 			for {
-				// check connection
 				log.Tracef("checking waiting relay connection for %+v", c)
 				deleteIt := false
 				s.rooms.Lock()
@@ -362,15 +378,12 @@ func (s *server) serve(listener net.Listener) error {
 					s.deleteRoom(room)
 					return
 				case <-ticker.C:
-					// time.Sleep(1 * time.Second)
 				}
 			}
 		}(connection, handshakeDeadline, firstMessageDeadline, releaseHandshake)
 	}
 }
 
-// deleteOldRooms checks for rooms at a regular interval and removes those that
-// have exceeded their allocated TTL.
 func (s *server) deleteOldRooms() {
 	ticker := time.NewTicker(s.roomCleanupInterval)
 	defer func() {
@@ -390,7 +403,7 @@ func (s *server) deleteOldRooms() {
 			s.rooms.Unlock()
 		case <-s.stop.ctx.Done():
 			if server := s.getServer(); server != nil {
-				log.Debugf("stop TCP server on %s", server.Addr())
+				log.Debugf("stop relay server on %s", server.Addr())
 				server.Close()
 				time.Sleep(time.Millisecond)
 			}
@@ -409,16 +422,8 @@ func (s *server) deleteOldRooms() {
 	}
 }
 
-// replaced by stop
-// func (s *server) stopRoomDeletion() {
-// 	log.Debug("stop room cleanup fired")
-// 	s.stopRoomCleanup <- struct{}{}
-// }
-
 var weakKey = []byte{1, 2, 3}
 
-// ErrAdmissionLimited is returned when a relay refuses a room join under its
-// configured per-source or per-room admission policy.
 var ErrAdmissionLimited = errors.New("relay admission rate limited")
 
 func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline time.Time) (result handshakeResult, err error) {
@@ -448,7 +453,6 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
 		}
 		return handshakeResult{room: request.Room, fast: true}, nil
 	}
-	// Initialize PAKE only after the peer has sent its first complete frame.
 	log.Debug("received relay PAKE initiator payload")
 	B, err := pake.InitCurve(weakKey, 1, "siec")
 	if err != nil {
@@ -466,7 +470,6 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
 	if err != nil {
 		return
 	}
-	// receive salt
 	salt, err := c.ReceiveWithDeadline(deadline)
 	if err != nil {
 		return
@@ -497,10 +500,6 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
 		return handshakeResult{}, passwordErr
 	}
 
-	// New clients pipeline their room frame. Give an upgraded control port a
-	// very small window to consume it before the banner so the capability can
-	// be bound to the parent room. Legacy clients still receive their banner
-	// after this bounded wait and then send the room as before.
 	var earlyRoom []byte
 	if s.fastAdmission != nil && s.banner != "" {
 		earlyDeadline := time.Now().Add(5 * time.Millisecond)
@@ -523,7 +522,6 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
 		result.room = string(roomBytes)
 	}
 
-	// send ok to tell client they are connected
 	banner := s.banner
 	if len(banner) == 0 {
 		banner = "ok"
@@ -544,7 +542,6 @@ func (s *server) clientHandshake(c *comm.Comm, deadline, firstMessageDeadline ti
 		return
 	}
 
-	// wait for client to tell me which room they want
 	log.Debug("waiting for answer")
 	if result.room == "" {
 		enc, receiveErr := c.ReceiveWithDeadline(deadline)
@@ -593,10 +590,7 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 		}
 	}
 
-	// create the room if it is new
 	if admission.created {
-		// tell the client that they got the room
-
 		err = sendAdmission("ok")
 		if err != nil {
 			log.Error(err)
@@ -617,10 +611,6 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 	log.Debug("room has second peer")
 	otherConnection := admission.otherConnection
 
-	// Confirm admission before exposing the second peer to frames that the
-	// waiting peer may already have buffered. Starting the pipe first can race
-	// an application frame ahead of this encrypted confirmation, causing the
-	// second client to interpret that frame as a relay response.
 	err = sendAdmission("ok")
 	if err != nil {
 		s.deleteRoom(room)
@@ -630,11 +620,9 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 		s.roomPaired()
 	}
 
-	// Both peers have completed relay admission; staple their connections.
 	var wg sync.WaitGroup
 	wg.Add(1)
 
-	// start piping
 	go func(com1, com2 *comm.Comm, wg *sync.WaitGroup) {
 		log.Debug("starting pipes")
 		pipeWithProtocol(com1.Connection(), com2.Connection(), s.roomProtocol)
@@ -643,7 +631,6 @@ func (s *server) clientCommunication(c *comm.Comm, handshake handshakeResult) (r
 	}(otherConnection, c, &wg)
 	wg.Wait()
 
-	// delete room
 	s.deleteRoom(room)
 	return
 }
@@ -665,9 +652,7 @@ func (s *server) deleteRoom(room string) {
 	delete(s.rooms.rooms, room)
 }
 
-// pipe creates a full-duplex pipe between the two sockets and
-// transfers data from one to the other.
-func pipe(conn1 net.Conn, conn2 net.Conn) {
+func pipe(conn1 transport.Conn, conn2 transport.Conn) {
 	pipeWithProtocol(conn1, conn2, nil)
 }
 
@@ -728,7 +713,7 @@ func observedRoomProtocol(payload []byte) (RoomProtocol, bool) {
 	return RoomProtocolSSH, true
 }
 
-func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error {
+func copyWithProtocolObservation(dst, src transport.Conn, onFrame func([]byte)) error {
 	observer := &firstFrameObserver{onFrame: onFrame}
 	buffer := make([]byte, 32*1024)
 	for !observer.done {
@@ -754,16 +739,14 @@ func copyWithProtocolObservation(dst, src net.Conn, onFrame func([]byte)) error 
 			return readErr
 		}
 	}
-	// Resume the normal net.Conn copy path after the first frame so long-lived
-	// transfers can still use the platform's optimized socket forwarding.
 	_, err := io.Copy(dst, src)
 	return err
 }
 
-func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol)) {
+func pipeWithProtocol(conn1 transport.Conn, conn2 transport.Conn, callback func(RoomProtocol)) {
 	copyDone := make(chan error, 2)
 	var reportOnce sync.Once
-	copyDirection := func(dst, src net.Conn) {
+	copyDirection := func(dst, src transport.Conn) {
 		var err error
 		if callback == nil {
 			_, err = io.Copy(dst, src)
@@ -784,19 +767,36 @@ func pipeWithProtocol(conn1 net.Conn, conn2 net.Conn, callback func(RoomProtocol
 	}
 }
 
+func dialCommWithTransport(ctx context.Context, tr transport.Transport, address string, timelimit ...time.Duration) (*comm.Comm, error) {
+	if tr == nil || tr.Name() == "tcp" {
+		return comm.NewConnectionContext(ctx, address, timelimit...)
+	}
+	timeout := 30 * time.Second
+	if len(timelimit) > 0 && timelimit[0] > 0 {
+		timeout = timelimit[0]
+	}
+	dialCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	network := "udp"
+	if tr.Name() != "quic" {
+		network = tr.Name()
+	}
+	conn, err := tr.Dial(dialCtx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return comm.New(conn), nil
+}
+
 func PingServer(address string) (err error) {
 	_, err = MeasureServerLatency(address, 300*time.Millisecond)
 	return err
 }
 
-// MeasureServerLatency performs a complete croc ping/pong exchange within one
-// overall deadline and returns its elapsed duration.
 func MeasureServerLatency(address string, timeout time.Duration) (duration time.Duration, err error) {
 	return MeasureServerLatencyContext(context.Background(), address, timeout)
 }
 
-// MeasureServerLatencyContext performs one relay probe and closes its
-// connection promptly when the caller cancels the probe race.
 func MeasureServerLatencyContext(ctx context.Context, address string, timeout time.Duration) (duration time.Duration, err error) {
 	log.Debugf("pinging %s", address)
 	started := time.Now()
@@ -837,24 +837,23 @@ func MeasureServerLatencyContext(ctx context.Context, address string, timeout ti
 	return 0, fmt.Errorf("no pong")
 }
 
-// ConnectToTCPServer will initiate a new connection
-// to the specified address, room with optional time limit
 func ConnectToTCPServer(address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, err error) {
 	c, banner, ipaddr, _, err = ConnectToTCPServerControl(address, password, room, timelimit...)
 	return
 }
 
-// ConnectToTCPServerControl joins a control room and returns an optional fast
-// data-admission capability advertised by an upgraded relay.
 func ConnectToTCPServerControl(address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, capability string, err error) {
 	return ConnectToTCPServerControlContext(context.Background(), address, password, room, timelimit...)
 }
 
-// ConnectToTCPServerControlContext joins a control room and closes the
-// connection if the caller cancels during dialing or relay authentication.
 func ConnectToTCPServerControlContext(ctx context.Context, address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, capability string, err error) {
+	return ConnectToServerControlContext(ctx, transport.DefaultTCP, address, password, room, timelimit...)
+}
+
+// ConnectToServerControlContext joins a control room over the specified transport (TCP or QUIC).
+func ConnectToServerControlContext(ctx context.Context, tr transport.Transport, address, password, room string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, capability string, err error) {
 	defer func() { err = redact.Error(err, password, room) }()
-	c, err = comm.NewConnectionContext(ctx, address, timelimit...)
+	c, err = dialCommWithTransport(ctx, tr, address, timelimit...)
 	if err != nil {
 		log.Debug(err)
 		return
@@ -873,22 +872,23 @@ func ConnectToTCPServerControlContext(ctx context.Context, address, password, ro
 	return
 }
 
-// ConnectToTCPServerWithCapability uses the optional upgraded-relay fast path
-// and transparently reconnects with the legacy PAKE handshake on rejection.
 func ConnectToTCPServerWithCapability(address, password, room, capability string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, fast bool, err error) {
 	return ConnectToTCPServerWithCapabilityContext(context.Background(), address, password, room, capability, timelimit...)
 }
 
-// ConnectToTCPServerWithCapabilityContext is
-// ConnectToTCPServerWithCapability with cancellation support.
 func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, password, room, capability string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, fast bool, err error) {
+	return ConnectToServerWithCapabilityContext(ctx, transport.DefaultTCP, address, password, room, capability, timelimit...)
+}
+
+// ConnectToServerWithCapabilityContext joins a data room over the specified transport (TCP or QUIC).
+func ConnectToServerWithCapabilityContext(ctx context.Context, tr transport.Transport, address, password, room, capability string, timelimit ...time.Duration) (c *comm.Comm, banner string, ipaddr string, fast bool, err error) {
 	defer func() { err = redact.Error(err, password, room, capability) }()
 	if capability != "" {
 		timeout := 30 * time.Second
 		if len(timelimit) > 0 {
 			timeout = timelimit[0]
 		}
-		c, err = comm.NewConnectionContext(ctx, address, timeout)
+		c, err = dialCommWithTransport(ctx, tr, address, timeout)
 		if err == nil {
 			stopClose := context.AfterFunc(ctx, c.Close)
 			defer stopClose()
@@ -921,24 +921,18 @@ func ConnectToTCPServerWithCapabilityContext(ctx context.Context, address, passw
 		}
 		log.Debug("fast relay admission unavailable; retrying legacy handshake")
 	}
-	c, banner, ipaddr, _, err = ConnectToTCPServerControlContext(ctx, address, password, room, timelimit...)
+	c, banner, ipaddr, _, err = ConnectToServerControlContext(ctx, tr, address, password, room, timelimit...)
 	return c, banner, ipaddr, false, err
 }
 
-// HandshakeTCPServer authenticates and joins a room over an already-open TCP
-// connection. Keeping raw dialing separate lets callers race address families
-// without admitting the same client to a relay room more than once.
 func HandshakeTCPServer(c *comm.Comm, password, room string) (banner string, ipaddr string, err error) {
 	banner, ipaddr, _, err = HandshakeTCPServerCapability(c, password, room)
 	return
 }
 
-// HandshakeTCPServerCapability is HandshakeTCPServer plus the optional opaque
-// data-port capability advertised by an upgraded relay.
 func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner string, ipaddr string, capability string, err error) {
 	defer func() { err = redact.Error(err, password, room) }()
 
-	// get PAKE connection with server to establish strong key to transfer info
 	A, err := pake.InitCurve(weakKey, 0, "siec")
 	if err != nil {
 		log.Debug(err)
@@ -969,7 +963,6 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
 		log.Debug(err)
 		return
 	}
-	// send salt
 	err = c.Send(salt)
 	if err != nil {
 		log.Debug(err)
@@ -988,11 +981,6 @@ func HandshakeTCPServerCapability(c *comm.Comm, password, room string) (banner s
 		return
 	}
 
-	// The room identifier uses the same relay-session key as the password, so
-	// there is no need to wait for the authentication banner before sending it.
-	// Existing relays read the frames in their original order and simply find
-	// this one already buffered after password verification. This pipelines the
-	// last admission flight without changing the wire format.
 	log.Debug("sending encrypted room identifier")
 	bRoom, err := crypt.Encrypt([]byte(room), strongKeyForEncryption)
 	if err != nil {

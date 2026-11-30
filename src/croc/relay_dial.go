@@ -12,6 +12,7 @@ import (
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/models"
 	"github.com/schollz/croc/v11/src/tcp"
+	"github.com/schollz/croc/v11/src/transport"
 	"github.com/schollz/peerdiscovery"
 )
 
@@ -40,9 +41,16 @@ type receiverRelayAttempt struct {
 	err    error
 }
 
-func raceRelayTCP(ctx context.Context, addresses []string, timeout, stagger time.Duration) (*comm.Comm, string, error) {
+func raceRelayTCP(ctx context.Context, tr transport.Transport, addresses []string, timeout, stagger time.Duration) (*comm.Comm, string, error) {
+	if tr == nil {
+		tr = transport.NewTCPTransport()
+	}
 	return raceRelayTCPWithDialer(ctx, addresses, timeout, stagger, func(ctx context.Context, address string, timeout time.Duration) (*comm.Comm, error) {
-		return comm.NewConnectionContext(ctx, address, timeout)
+		rawConn, err := tr.DialContext(ctx, address, timeout)
+		if err != nil {
+			return nil, err
+		}
+		return comm.New(rawConn), nil
 	})
 }
 
@@ -114,12 +122,16 @@ func (c *Client) connectRelayControl(addresses ...string) (relayControlResult, e
 }
 
 func (c *Client) connectRelayControlContext(ctx context.Context, addresses ...string) (relayControlResult, error) {
-	connection, address, err := raceRelayTCP(ctx, addresses, 5*time.Second, relayHappyEyeballsDelay)
+	var tr transport.Transport
+	if c != nil {
+		tr = c.transport
+	}
+	connection, address, err := raceRelayTCP(ctx, tr, addresses, 5*time.Second, relayHappyEyeballsDelay)
 	if err != nil {
 		return relayControlResult{}, err
 	}
 	stopClose := context.AfterFunc(ctx, connection.Close)
-	banner, externalIP, capability, err := tcp.HandshakeTCPServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
+	banner, externalIP, capability, err := tcp.HandshakeServerCapability(connection, c.Options.RelayPassword, c.Options.RoomName)
 	closeStopped := stopClose()
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		connection.Close()

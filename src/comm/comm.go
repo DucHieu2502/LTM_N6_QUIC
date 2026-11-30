@@ -16,6 +16,7 @@ import (
 	"github.com/magisterquis/connectproxy"
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/models"
+	"github.com/schollz/croc/v11/src/transport"
 	"github.com/schollz/croc/v11/src/utils"
 	"golang.org/x/net/proxy"
 )
@@ -38,7 +39,7 @@ const messageBodyReadTimeout = 10 * time.Minute
 
 // Comm is some basic TCP communication
 type Comm struct {
-	connection net.Conn
+	connection transport.Conn
 	writeMu    sync.Mutex
 }
 
@@ -63,7 +64,7 @@ func NewConnectionContext(ctx context.Context, address string, timelimit ...time
 		dialCtx, cancel = context.WithTimeout(ctx, tlimit)
 	}
 	defer cancel()
-	var connection net.Conn
+	var connection transport.Conn
 	if Socks5Proxy != "" && !utils.IsLocalIP(address) {
 		var dialer proxy.Dialer
 		proxyAddress := Socks5Proxy
@@ -84,7 +85,9 @@ func NewConnectionContext(ctx context.Context, address string, timelimit ...time
 			return
 		}
 		log.Debug("dialing with dialer.Dial")
-		connection, err = dialProxyContext(dialCtx, dialer, "tcp", address)
+		var rawConn net.Conn
+		rawConn, err = dialProxyContext(dialCtx, dialer, "tcp", address)
+		connection = transport.WrapNetConn(rawConn)
 	} else if HttpProxy != "" && !utils.IsLocalIP(address) {
 		var dialer proxy.Dialer
 		proxyAddress := HttpProxy
@@ -105,14 +108,15 @@ func NewConnectionContext(ctx context.Context, address string, timelimit ...time
 			return
 		}
 		log.Debug("dialing with dialer.Dial")
-		connection, err = dialProxyContext(dialCtx, dialer, "tcp", address)
-
+		var rawConn net.Conn
+		rawConn, err = dialProxyContext(dialCtx, dialer, "tcp", address)
+		connection = transport.WrapNetConn(rawConn)
 	} else {
 		log.Debugf("dialing to %s with timelimit %s", address, tlimit)
 		var directAddress string
 		directAddress, err = models.ResolveRelayAddress(dialCtx, address)
 		if err == nil {
-			connection, err = (&net.Dialer{}).DialContext(dialCtx, "tcp", directAddress)
+			connection, err = transport.DefaultTCP.DialContext(dialCtx, "tcp", directAddress)
 		}
 	}
 	if err != nil {
@@ -167,7 +171,7 @@ func dialProxyContext(ctx context.Context, dialer proxy.Dialer, network, address
 }
 
 // New returns a new comm
-func New(c net.Conn) *Comm {
+func New(c transport.Conn) *Comm {
 	if err := c.SetReadDeadline(time.Now().Add(3 * time.Hour)); err != nil {
 		log.Warnf("error setting read deadline: %v", err)
 	}
@@ -182,8 +186,8 @@ func New(c net.Conn) *Comm {
 	return comm
 }
 
-// Connection returns the net.Conn connection
-func (c *Comm) Connection() net.Conn {
+// Connection returns the transport connection
+func (c *Comm) Connection() transport.Conn {
 	return c.connection
 }
 

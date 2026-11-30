@@ -24,6 +24,7 @@ import (
 	"github.com/schollz/croc/v11/src/storeclient"
 	"github.com/schollz/croc/v11/src/tcp"
 	"github.com/schollz/croc/v11/src/termui"
+	"github.com/schollz/croc/v11/src/transport"
 	"github.com/schollz/croc/v11/src/utils"
 	buildversion "github.com/schollz/croc/v11/src/version"
 	"github.com/schollz/pake/v3"
@@ -218,7 +219,12 @@ func newApp() *cli.App {
 		&cli.StringFlag{Name: "socks5", Value: "", Usage: "SOCKS5 proxy address (relay DNS is resolved by the proxy)", EnvVars: []string{"SOCKS5_PROXY"}},
 		&cli.StringFlag{Name: "connect", Value: "", Usage: "add a http proxy", EnvVars: []string{"HTTP_PROXY"}},
 		&cli.StringFlag{Name: "throttleUpload", Value: "", Usage: "throttle the upload speed e.g. 500k"},
+
+		&cli.StringFlag{Name: "transport", Value: "tcp", Usage: "transport protocol to use: tcp or quic", EnvVars: []string{"CROC_TRANSPORT"}},
+		&cli.StringFlag{Name: "udp-port", Value: "9009", Usage: "UDP port for QUIC relay listener (can share port number with TCP)", EnvVars: []string{"CROC_UDP_PORT"}},
+		&cli.StringFlag{Name: "quic-cert-fingerprint", Value: "", Usage: "optional SHA-256 hex fingerprint to pin the QUIC relay TLS certificate", EnvVars: []string{"CROC_QUIC_CERT_FINGERPRINT"}},
 	}
+
 	app.EnableBashCompletion = true
 	app.HideHelp = false
 	app.HideVersion = false
@@ -606,16 +612,39 @@ func send(c *cli.Context) (err error) {
 	setDebugLevel(c)
 	comm.Socks5Proxy = c.String("socks5")
 	comm.HttpProxy = c.String("connect")
-	transport, err := croc.ParseTransportMode(c.String("transport"))
+	dataTransport, err := croc.ParseTransportMode(c.String("transport"))
 	if err != nil {
 		return err
 	}
 	stored := c.Bool("store") || (c.Command != nil && c.Command.Name == "store")
-	if stored && transport != croc.TransportAuto {
+	if stored && dataTransport != croc.TransportAuto {
 		return errors.New("--transport must be auto for stored transfers")
 	}
 	if stored {
 		return sendStored(c)
+	}
+
+	netTransport := c.GlobalString("transport")
+	if netTransport == "" {
+		netTransport = c.String("transport")
+	}
+	// If subcommand --transport holds data transport mode (auto/derp/relay), read global --transport for wire protocol (tcp/quic).
+	if strings.EqualFold(netTransport, string(croc.TransportAuto)) ||
+		strings.EqualFold(netTransport, string(croc.TransportDERP)) ||
+		strings.EqualFold(netTransport, string(croc.TransportRelay)) {
+		netTransport = os.Getenv("CROC_TRANSPORT")
+		if netTransport == "" {
+			netTransport = "tcp"
+		}
+	}
+	udpPort := c.GlobalString("udp-port")
+	quicFingerprint := c.GlobalString("quic-cert-fingerprint")
+
+	tr, _, err := transport.NewByName(netTransport, transport.QUICConfig{
+		CertFingerprintSHA256: quicFingerprint,
+	})
+	if err != nil {
+		return err
 	}
 
 	portParam := c.Int("port")
@@ -647,37 +676,40 @@ func send(c *cli.Context) (err error) {
 	}
 
 	crocOptions := croc.Options{
-		SharedSecret:      c.String("code"),
-		IsSender:          true,
-		Debug:             c.Bool("debug"),
-		NoPrompt:          c.Bool("yes"),
-		RelayAddress:      c.String("relay"),
-		RelayAddress6:     c.String("relay6"),
-		Stdout:            c.Bool("stdout"),
-		DisableLocal:      c.Bool("no-local"),
-		OnlyLocal:         c.Bool("local"),
-		IgnoreStdin:       c.Bool("ignore-stdin"),
-		RelayPorts:        ports,
-		Ask:               c.Bool("ask"),
-		NoMultiplexing:    c.Bool("no-multi"),
-		RelayPassword:     determinePass(c),
-		SendingText:       c.String("text") != "",
-		NoCompress:        c.Bool("no-compress"),
-		Overwrite:         c.Bool("overwrite"),
-		Rename:            c.Bool("rename"),
-		Curve:             c.String("curve"),
-		HashAlgorithm:     c.String("hash"),
-		ThrottleUpload:    c.String("throttleUpload"),
-		ZipFolder:         c.Bool("zip"),
-		GitIgnore:         c.Bool("git"),
-		ShowQrCode:        c.Bool("qrcode"),
-		MulticastAddress:  c.String("multicast"),
-		Exclude:           excludeStrings,
-		ExcludeFile:       excludeFiles,
-		Quiet:             c.Bool("quiet"),
-		DisableClipboard:  c.Bool("disable-clipboard"),
-		ExtendedClipboard: c.Bool("extended-clipboard"),
-		Transport:         transport,
+		SharedSecret:        c.String("code"),
+		IsSender:            true,
+		Debug:               c.Bool("debug"),
+		NoPrompt:            c.Bool("yes"),
+		RelayAddress:        c.String("relay"),
+		RelayAddress6:       c.String("relay6"),
+		Stdout:              c.Bool("stdout"),
+		DisableLocal:        c.Bool("no-local"),
+		OnlyLocal:           c.Bool("local"),
+		IgnoreStdin:         c.Bool("ignore-stdin"),
+		RelayPorts:          ports,
+		Ask:                 c.Bool("ask"),
+		NoMultiplexing:      c.Bool("no-multi"),
+		RelayPassword:       determinePass(c),
+		SendingText:         c.String("text") != "",
+		NoCompress:          c.Bool("no-compress"),
+		Overwrite:           c.Bool("overwrite"),
+		Rename:              c.Bool("rename"),
+		Curve:               c.String("curve"),
+		HashAlgorithm:       c.String("hash"),
+		ThrottleUpload:      c.String("throttleUpload"),
+		ZipFolder:           c.Bool("zip"),
+		GitIgnore:           c.Bool("git"),
+		ShowQrCode:          c.Bool("qrcode"),
+		MulticastAddress:    c.String("multicast"),
+		Exclude:             excludeStrings,
+		ExcludeFile:         excludeFiles,
+		Quiet:               c.Bool("quiet"),
+		DisableClipboard:    c.Bool("disable-clipboard"),
+		ExtendedClipboard:   c.Bool("extended-clipboard"),
+		Transport:           dataTransport,
+		NetTransport:        netTransport,
+		UDPPort:             udpPort,
+		QUICCertFingerprint: quicFingerprint,
 	}
 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
 		crocOptions.RelayAddress6 = ""
@@ -770,7 +802,9 @@ Or you can go back to the classic croc behavior by enabling classic mode:
 	if len(crocOptions.SharedSecret) == 0 {
 		if publicRelayMode {
 			var relayIndex int
-			relayIndex, err = selectPublicRelay(c.Context, tcp.MeasureServerLatencyContext)
+			relayIndex, err = selectPublicRelay(c.Context, func(ctx context.Context, addr string) (time.Duration, error) {
+				return tcp.MeasureServerLatencyContext(ctx, tr, addr)
+			})
 			if err != nil {
 				return err
 			}
@@ -980,26 +1014,29 @@ func receive(c *cli.Context) (err error) {
 		return receiveStored(c, storedToken)
 	}
 	crocOptions := croc.Options{
-		SharedSecret:      c.String("code"),
-		IsSender:          false,
-		Debug:             c.Bool("debug"),
-		NoPrompt:          c.Bool("yes"),
-		RelayAddress:      c.String("relay"),
-		RelayAddress6:     c.String("relay6"),
-		Stdout:            c.Bool("stdout"),
-		Ask:               c.Bool("ask"),
-		RelayPassword:     determinePass(c),
-		OnlyLocal:         c.Bool("local"),
-		IP:                c.String("ip"),
-		Overwrite:         c.Bool("overwrite"),
-		Rename:            c.Bool("rename"),
-		Curve:             c.String("curve"),
-		TestFlag:          c.Bool("testing"),
-		MulticastAddress:  c.String("multicast"),
-		Quiet:             c.Bool("quiet"),
-		DisableClipboard:  c.Bool("disable-clipboard"),
-		ExtendedClipboard: c.Bool("extended-clipboard"),
-		Transport:         croc.TransportAuto,
+		SharedSecret:        c.String("code"),
+		IsSender:            false,
+		Debug:               c.Bool("debug"),
+		NoPrompt:            c.Bool("yes"),
+		RelayAddress:        c.String("relay"),
+		RelayAddress6:       c.String("relay6"),
+		Stdout:              c.Bool("stdout"),
+		Ask:                 c.Bool("ask"),
+		RelayPassword:       determinePass(c),
+		OnlyLocal:           c.Bool("local"),
+		IP:                  c.String("ip"),
+		Overwrite:           c.Bool("overwrite"),
+		Rename:              c.Bool("rename"),
+		Curve:               c.String("curve"),
+		TestFlag:            c.Bool("testing"),
+		MulticastAddress:    c.String("multicast"),
+		Quiet:               c.Bool("quiet"),
+		DisableClipboard:    c.Bool("disable-clipboard"),
+		ExtendedClipboard:   c.Bool("extended-clipboard"),
+		Transport:           croc.TransportAuto,
+		NetTransport:        c.String("transport"),
+		UDPPort:             c.String("udp-port"),
+		QUICCertFingerprint: c.String("quic-cert-fingerprint"),
 	}
 	if crocOptions.RelayAddress != models.DEFAULT_RELAY {
 		crocOptions.RelayAddress6 = ""
@@ -1249,6 +1286,14 @@ func relay(c *cli.Context) (err error) {
 	if capabilityErr != nil {
 		return capabilityErr
 	}
+	quicTransport := transport.NewQUICTransport(transport.QUICConfig{
+		CertFingerprintSHA256: c.String("quic-cert-fingerprint"),
+	})
+	udpControlPort := strings.TrimSpace(c.String("udp-port"))
+	if udpControlPort == "" {
+		udpControlPort = ports[0]
+	}
+
 	for i, port := range ports {
 		if i == 0 {
 			continue
@@ -1272,7 +1317,50 @@ func relay(c *cli.Context) (err error) {
 				panic(err)
 			}
 		}(port)
+		go func(portStr string) {
+			err := tcp.RunWithOptionsAsync(
+				host,
+				portStr,
+				determinePass(c),
+				tcp.WithTransport(quicTransport),
+				tcp.WithLogLevel(debugString),
+				tcp.WithMaxRoomsOpen(maxRoomsOpen),
+				tcp.WithMaxPendingHandshakes(maxPendingHandshakes),
+				tcp.WithMaxPendingHandshakesPerSource(maxPendingHandshakesPerSource),
+				tcp.WithFirstMessageTimeout(firstMessageTimeout),
+				tcp.WithHandshakeTimeout(handshakeTimeout),
+				tcp.WithAdmissionLimits(sourceJoinLimit, roomJoinLimit, joinLimitWindow),
+				tcp.WithFastAdmission(capabilitySet),
+				tcp.WithCtx(c.Context),
+			)
+			if err != nil {
+				panic(err)
+			}
+		}(port)
 	}
+	go func() {
+		err := tcp.RunWithOptionsAsync(
+			host,
+			udpControlPort,
+			determinePass(c),
+			tcp.WithTransport(quicTransport),
+			tcp.WithBanner(tcpPorts),
+			tcp.WithLogLevel(debugString),
+			tcp.WithMaxRoomsOpen(maxRoomsOpen),
+			tcp.WithMaxPendingHandshakes(maxPendingHandshakes),
+			tcp.WithMaxPendingHandshakesPerSource(maxPendingHandshakesPerSource),
+			tcp.WithFirstMessageTimeout(firstMessageTimeout),
+			tcp.WithHandshakeTimeout(handshakeTimeout),
+			tcp.WithAdmissionLimits(sourceJoinLimit, roomJoinLimit, joinLimitWindow),
+			tcp.WithFastAdmission(capabilitySet),
+			tcp.WithCtx(c.Context),
+			tcp.WithRoomPairedCallback(roomPaired),
+			tcp.WithRoomProtocolCallback(roomProtocol),
+		)
+		if err != nil {
+			panic(err)
+		}
+	}()
 	return tcp.RunWithOptionsAsync(
 		host,
 		ports[0],

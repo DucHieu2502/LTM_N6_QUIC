@@ -12,12 +12,13 @@ import (
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/message"
 	"github.com/schollz/croc/v11/src/tailcattransport"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 func stagedTestBundle(path string) *tailcatDataBundle {
 	local, remote := net.Pipe()
 	return &tailcatDataBundle{
-		connections: []net.Conn{local},
+		connections: transport.WrapNetConns([]net.Conn{local}),
 		stats: func() tailcattransport.BundleStats {
 			return tailcattransport.BundleStats{Path: path, StreamCount: 1}
 		},

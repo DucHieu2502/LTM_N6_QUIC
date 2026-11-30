@@ -47,6 +47,7 @@ import (
 	"github.com/schollz/croc/v11/src/tailcattransport"
 	"github.com/schollz/croc/v11/src/tcp"
 	"github.com/schollz/croc/v11/src/termui"
+	"github.com/schollz/croc/v11/src/transport"
 	"github.com/schollz/croc/v11/src/utils"
 )
 
@@ -94,41 +95,44 @@ func Debug(debug bool) {
 
 // Options specifies user specific options
 type Options struct {
-	IsSender          bool
-	SharedSecret      string
-	RoomName          string
-	Debug             bool
-	RelayAddress      string
-	RelayAddress6     string
-	PublicRelay       bool
-	RelayPorts        []string
-	RelayPassword     string
-	Stdout            bool
-	NoPrompt          bool
-	NoMultiplexing    bool
-	DisableLocal      bool
-	OnlyLocal         bool
-	IgnoreStdin       bool
-	Ask               bool
-	SendingText       bool
-	NoCompress        bool
-	IP                string
-	Overwrite         bool
-	Rename            bool
-	Curve             string
-	HashAlgorithm     string
-	ThrottleUpload    string
-	ZipFolder         bool
-	TestFlag          bool
-	GitIgnore         bool
-	MulticastAddress  string
-	ShowQrCode        bool
-	Exclude           []string
-	ExcludeFile       []string
-	Quiet             bool
-	DisableClipboard  bool
-	ExtendedClipboard bool
-	Transport         TransportMode `json:",omitempty"`
+	IsSender            bool
+	SharedSecret        string
+	RoomName            string
+	Debug               bool
+	RelayAddress        string
+	RelayAddress6       string
+	PublicRelay         bool
+	RelayPorts          []string
+	RelayPassword       string
+	Stdout              bool
+	NoPrompt            bool
+	NoMultiplexing      bool
+	DisableLocal        bool
+	OnlyLocal           bool
+	IgnoreStdin         bool
+	Ask                 bool
+	SendingText         bool
+	NoCompress          bool
+	IP                  string
+	Overwrite           bool
+	Rename              bool
+	Curve               string
+	HashAlgorithm       string
+	ThrottleUpload      string
+	ZipFolder           bool
+	TestFlag            bool
+	GitIgnore           bool
+	MulticastAddress    string
+	ShowQrCode          bool
+	Exclude             []string
+	ExcludeFile         []string
+	Quiet               bool
+	DisableClipboard    bool
+	ExtendedClipboard   bool
+	Transport           TransportMode `json:",omitempty"`
+	NetTransport        string        `json:",omitempty"`
+	UDPPort             string        `json:",omitempty"`
+	QUICCertFingerprint string        `json:",omitempty"`
 }
 
 // TransportMode controls how a sender selects the file-data connection after
@@ -222,7 +226,8 @@ type Client struct {
 	limiter                *rate.Limiter
 	dataAEAD               cipher.AEAD
 
-	// tcp connections
+	// connections abstracted via transport.Conn
+	transport                  transport.Transport
 	connectionsMu              sync.RWMutex
 	conn                       []*comm.Comm
 	baseRoomName               string
@@ -395,20 +400,31 @@ func New(ops Options) (*Client, error) {
 	return newClient(ops, defaultTailcatDataTransport())
 }
 
-func newClient(ops Options, transport tailcatDataTransport) (c *Client, err error) {
+func newClient(ops Options, tcTransport tailcatDataTransport) (c *Client, err error) {
 	defer func() { err = redact.Error(err, ops.SharedSecret) }()
 	c = new(Client)
 	c.startup.start()
+	tr, _, err := transport.NewByName(ops.NetTransport, transport.QUICConfig{
+		CertFingerprintSHA256: ops.QUICCertFingerprint,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.transport = tr
 	c.exactHashPending = -1
 	c.exactHashResults = make(map[int]bool)
-	if transport == nil {
-		transport = defaultTailcatDataTransport()
+	if tcTransport == nil {
+		tcTransport = defaultTailcatDataTransport()
 	}
-	c.tailcat.transport = transport
+	c.tailcat.transport = tcTransport
 	c.FilesHasFinished = make(map[int]struct{})
 
 	// setup basic info
 	c.Options = ops
+	if c.transport.Name() == "quic" && c.Options.UDPPort != "" {
+		c.Options.RelayAddress = applyRelayUDPPort(c.Options.RelayAddress, c.Options.UDPPort)
+		c.Options.RelayAddress6 = applyRelayUDPPort(c.Options.RelayAddress6, c.Options.UDPPort)
+	}
 	c.Options.Transport, err = ParseTransportMode(string(c.Options.Transport))
 	if err != nil {
 		return nil, err
@@ -499,6 +515,19 @@ func newClient(ops Options, transport tailcatDataTransport) (c *Client, err erro
 	c.externalIPReady = make(chan struct{})
 	c.stop = newStop(context.Background())
 	return
+}
+
+func applyRelayUDPPort(address, udpPort string) string {
+	address = strings.TrimSpace(address)
+	udpPort = strings.TrimSpace(udpPort)
+	if address == "" || udpPort == "" {
+		return address
+	}
+	host, _, err := net.SplitHostPort(address)
+	if err != nil {
+		host = address
+	}
+	return net.JoinHostPort(host, udpPort)
 }
 
 func (c *Client) redactError(err error) error {
@@ -870,7 +899,6 @@ func isEmptyFolder(folderPath string) (bool, error) {
 }
 
 func normalizeReceiveFolder(folder string) (string, error) {
-	// receivefs.Normalize centrally rejects sensitive path components.
 	cleanFolder, err := receivefs.Normalize(folder, true)
 	if err != nil {
 		return "", fmt.Errorf("filename must be a local path: %w", err)
@@ -993,8 +1021,6 @@ func (c *Client) closeReceiveFilesystem() {
 	}
 }
 
-// helper function to walk each subfolder and parses against an ignore file.
-// returns a hashmap Key: Absolute filepath, Value: boolean (true=ignore)
 func gitWalk(ctx context.Context, dir string, gitObj *ignore.GitIgnore, files map[string]bool) error {
 	var ignoredDir bool
 	var current string
@@ -1010,7 +1036,7 @@ func gitWalk(ctx context.Context, dir string, gitObj *ignore.GitIgnore, files ma
 			return nil
 		}
 		if info.IsDir() && filepath.Base(path) == filepath.Base(dir) {
-			ignoredDir = false // Skip applying ignore rules for root directory
+			ignoredDir = false
 			return nil
 		}
 		if gitObj.MatchesPath(info.Name()) {
@@ -1035,32 +1061,21 @@ func isChild(parentPath, childPath string) bool {
 	if err != nil {
 		return false
 	}
-	// Only "." or a component that is exactly ".." (optionally followed by more
-	// path segments) means childPath is not under parentPath. A bare HasPrefix
-	// on ".." wrongly rejects legitimate children whose name merely starts with
-	// ".." (e.g. "..cache"), matching the pathWithin helper in utils.
 	return relPath != ".." && !strings.HasPrefix(relPath, ".."+string(os.PathSeparator))
 }
 
-// This function retrieves the important file information
-// for every file that will be transferred
 func GetFilesInfo(fnames []string, zipfolder bool, ignoreGit bool, exclusions []string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
 	return GetFilesInfoContext(context.Background(), fnames, zipfolder, ignoreGit, exclusions)
 }
 
-// GetFilesInfoContext is GetFilesInfo with cancellation support.
 func GetFilesInfoContext(ctx context.Context, fnames []string, zipfolder bool, ignoreGit bool, exclusions []string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
 	return GetFilesInfoWithExactExclusionsContext(ctx, fnames, zipfolder, ignoreGit, exclusions, nil)
 }
 
-// GetFilesInfoWithExactExclusions retrieves file information while applying
-// both the legacy substring exclusions and exact relative-path exclusions.
 func GetFilesInfoWithExactExclusions(fnames []string, zipfolder bool, ignoreGit bool, exclusions, exactExclusions []string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
 	return GetFilesInfoWithExactExclusionsContext(context.Background(), fnames, zipfolder, ignoreGit, exclusions, exactExclusions)
 }
 
-// GetFilesInfoWithExactExclusionsContext retrieves file information while
-// allowing a large directory walk or zip operation to be canceled.
 func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string, zipfolder bool, ignoreGit bool, exclusions, exactExclusions []string) (filesInfo []FileInfo, emptyFolders []FileInfo, totalNumberFolders int, err error) {
 	if ctx == nil {
 		ctx = context.Background()
@@ -1068,14 +1083,12 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
 	if err = ctx.Err(); err != nil {
 		return
 	}
-	// fnames: the relative/absolute paths of files/folders that will be transferred
 	totalNumberFolders = 0
 	var paths []string
 	for _, fname := range fnames {
 		if err = ctx.Err(); err != nil {
 			return
 		}
-		// Support wildcard
 		if strings.Contains(fname, "*") {
 			matches, errGlob := filepath.Glob(fname)
 			if errGlob != nil {
@@ -1230,7 +1243,6 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
 						totalNumberFolders++
 						if isEmptyFolder {
 							emptyFolders = append(emptyFolders, FileInfo{
-								// Name: info.Name(),
 								FolderRemote: remoteFolderPath(filepath.Dir(absPath), pathName, string(os.PathSeparator)),
 							})
 						}
@@ -1265,9 +1277,6 @@ func GetFilesInfoWithExactExclusionsContext(ctx context.Context, fnames []string
 	return
 }
 
-// remoteFolderPath returns folderPath relative to parentDir, using forward
-// slashes and a trailing slash, as sent to the receiver. parentDir may be a
-// filesystem root such as "/" or `D:\` that already ends in a separator.
 func remoteFolderPath(parentDir, folderPath, separator string) string {
 	prefix := parentDir
 	if !strings.HasSuffix(prefix, separator) {
@@ -1366,9 +1375,6 @@ func (c *Client) sendCollectFiles(filesInfo []FileInfo) (err error) {
 
 const compressionSampleSize = 256 << 10
 
-// shouldCompressFile samples the beginning of a file. Deflate output within
-// two percent of the input is treated as incompressible, avoiding codec work
-// and slight wire expansion for archives, media, and encrypted files.
 func shouldCompressFile(path string, sample, compressedOutput []byte) (bool, []byte) {
 	file, err := os.Open(path)
 	if err != nil {
@@ -1390,8 +1396,6 @@ func (c *Client) currentFileUsesCompression() bool {
 	if c.Options.NoCompress {
 		return false
 	}
-	// Older peers only understand the global switch and expect all chunks to
-	// be compressed whenever NoCompress is false.
 	if !c.peerPerFileCompression {
 		return true
 	}
@@ -1402,13 +1406,11 @@ func (c *Client) currentFileUsesCompression() bool {
 
 func (c *Client) broadcastOnLocalNetwork(useipv6 bool) {
 	var timeLimit time.Duration
-	// if we don't use an external relay, the broadcast messages need to be sent continuously
 	if c.Options.OnlyLocal {
 		timeLimit = -1 * time.Second
 	} else {
 		timeLimit = 30 * time.Second
 	}
-	// look for peers first
 	settings := peerdiscovery.Settings{
 		Limit:     -1,
 		Payload:   []byte("croc" + c.localRelayPort),
@@ -1446,7 +1448,7 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
 	}
 	localControlAddress := "127.0.0.1:" + c.localRelayPort
 	var banner string
-	conn, banner, _, _, err := tcp.ConnectToTCPServerControlContext(c.stop.ctx, localControlAddress, c.Options.RelayPassword, c.Options.RoomName)
+	conn, banner, _, _, err := tcp.ConnectToServerControlContext(c.stop.ctx, c.transport, localControlAddress, c.Options.RelayPassword, c.Options.RoomName)
 	log.Debugf("banner: %s", banner)
 	if err != nil {
 		err = fmt.Errorf("could not connect to 127.0.0.1:%s: %w", c.localRelayPort, err)
@@ -1454,7 +1456,6 @@ func (c *Client) transferOverLocalRelay(errchan chan<- error) {
 		if c.Options.OnlyLocal || c.stop.ctx.Err() != nil {
 			errchan <- err
 		}
-		// Otherwise this is not fatal because the external relay is still racing.
 		return
 	}
 	stopClose := context.AfterFunc(c.stop.ctx, conn.Close)
@@ -1622,9 +1623,6 @@ func (c *Client) senderWaitForHandshake(conn *comm.Comm) error {
 	}
 }
 
-// receiveControlFrame ignores relay keepalives while a pre-transfer control
-// exchange is waiting for its next application frame. A keepalive may be
-// queued immediately after room admission, before the peer's PAKE response.
 func receiveControlFrame(conn *comm.Comm) ([]byte, error) {
 	deadline := time.Now().Add(localProbeResponseTimeout)
 	for {
@@ -1694,7 +1692,7 @@ func (c *Client) reconnectRelayAttempt(handshake func(*comm.Comm) error) error {
 	}
 	var reconnectErrors []string
 	for _, address := range candidates {
-		conn, banner, ipaddr, capability, err := tcp.ConnectToTCPServerControlContext(c.stop.ctx, address, c.Options.RelayPassword, room)
+		conn, banner, ipaddr, capability, err := tcp.ConnectToServerControlContext(c.stop.ctx, c.transport, address, c.Options.RelayPassword, room)
 		if err != nil {
 			reconnectErrors = append(reconnectErrors, fmt.Sprintf("%s: %v", address, err))
 			continue
@@ -1769,6 +1767,12 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	if c.Options.RelayPassword != models.DEFAULT_PASSPHRASE {
 		flags.WriteString("--pass " + c.Options.RelayPassword + " ")
 	}
+	if c.transport != nil && c.transport.Name() == "quic" {
+		flags.WriteString("--transport quic ")
+		if c.Options.UDPPort != "" {
+			flags.WriteString("--udp-port " + c.Options.UDPPort + " ")
+		}
+	}
 	webURL := ""
 	if c.Options.Transport != TransportDERP {
 		webURL = webReceiveURL(c.Options.SharedSecret)
@@ -1792,21 +1796,14 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 		machid, _ := machineid.ID()
 		fmt.Fprintf(os.Stderr, "\rYour machine ID is '%s'\n", machid)
 	}
-	// c.spinner.Suffix = " waiting for recipient..."
-	// c.spinner.Start()
-	// create channel for quitting
-	// connect to the relay for messaging
 	errchan := make(chan error, 1)
 
 	if !c.Options.DisableLocal {
-		// add two things to the error channel
 		errchan = make(chan error, 2)
 		if err := c.setupLocalRelay(); err != nil {
 			return fmt.Errorf("start local relay: %w", err)
 		}
-		// broadcast on ipv4
 		go c.broadcastOnLocalNetwork(false)
-		// broadcast on ipv6
 		go c.broadcastOnLocalNetwork(true)
 		go c.transferOverLocalRelay(errchan)
 	}
@@ -1826,8 +1823,6 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 			stopClose := context.AfterFunc(c.stop.ctx, route.connection.Close)
 			defer stopClose()
 			defer route.connection.Close()
-			// Preserve the public relay's observation before a direct route can
-			// switch the sender to its own loopback relay.
 			c.ExternalIP = route.externalIP
 			c.markExternalIPReady()
 			if routeErr = c.senderWaitForHandshake(route.connection); routeErr != nil {
@@ -1864,7 +1859,7 @@ func (c *Client) Send(filesInfo []FileInfo, emptyFoldersToTransfer []FileInfo, t
 	case err = <-errchan:
 	}
 	if err == nil {
-		return // no error
+		return
 	} else {
 		log.Debugf("error from errchan: %v", c.redactError(err))
 		if strings.Contains(err.Error(), "could not secure channel") {
@@ -1888,7 +1883,6 @@ func showReceiveCommandQrCode(command string) {
 	}
 }
 
-// ShowReceiveCommandQrCode prints a QR code for a share URL.
 func ShowReceiveCommandQrCode(command string) {
 	showReceiveCommandQrCode(command)
 }
@@ -1985,8 +1979,6 @@ func (c *Client) Receive() (err error) {
 		return err
 	}
 	defer c.closeReceiveFilesystem()
-	// recipient will look for peers first
-	// and continue if it doesn't find any within 100 ms
 	usingLocal := false
 	isIPset := false
 
@@ -1996,7 +1988,6 @@ func (c *Client) Receive() (err error) {
 	}
 
 	if c.Options.IP != "" {
-		// check ip version
 		if strings.Count(c.Options.IP, ":") >= 2 {
 			log.Debug("assume ipv6")
 			c.Options.RelayAddress6 = c.Options.IP
@@ -2035,8 +2026,6 @@ func (c *Client) Receive() (err error) {
 		log.Debugf("TEST FLAG ENABLED, TESTING LOCAL IPS")
 	}
 	if c.Options.TestFlag || (!usingLocal && !c.Options.DisableLocal && !isIPset) {
-		// ask the sender for their local ips and port
-		// and try to connect to them
 		var ips []string
 		err = func() (err error) {
 			var A *pake.Pake
@@ -2103,7 +2092,6 @@ func (c *Client) Receive() (err error) {
 			}
 			kA := keys.EncryptionKey
 
-			// secure ipRequest
 			data, err = encryptLocalProbePayload(kA, ipRequest)
 			if err != nil {
 				return
@@ -2134,30 +2122,8 @@ func (c *Client) Receive() (err error) {
 				ipv4Addr, ipv4Net, errNet := net.ParseCIDR(fmt.Sprintf("%s/24", ip))
 				log.Debugf("ipv4Add4: %+v, ipv4Net: %+v, err: %+v", ipv4Addr, ipv4Net, errNet)
 
-				// For peer-to-peer connectivity within a LAN, the sender and receiver don't need to be on the same subnet.
-				// Even with NAT routers in their respective local networks,
-				// a receiver behind NAT can establish direct access to the sender without requiring internet connectivity.
-				// Conversely, the local networks on the sender and receiver may overlap but not be connected.
-				// This often occurs with 192.168.0.0/30 and 192.168.1.0/30 subnets.
-
-				// localIps, _ := utils.GetLocalIPs()
-				// haveLocalIP := false
-				// for _, localIP := range localIps {
-				// 	localIPparsed := net.ParseIP(localIP)
-				// 	log.Debugf("localIP: %+v, localIPparsed: %+v", localIP, localIPparsed)
-				// 	if ipv4Net.Contains(localIPparsed) {
-				// 		haveLocalIP = true
-				// 		log.Debugf("ip: %+v is a local IP", ip)
-				// 		break
-				// 	}
-				// }
-				// if !haveLocalIP {
-				// 	log.Debugf("%s is not a local IP, skipping", ip)
-				// 	continue
-				// }
-
 				serverTry := net.JoinHostPort(ip, port)
-				conn, banner2, externalIP, _, errConn := tcp.ConnectToTCPServerControlContext(c.stop.ctx, serverTry, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
+				conn, banner2, externalIP, _, errConn := tcp.ConnectToServerControlContext(c.stop.ctx, c.transport, serverTry, c.Options.RelayPassword, c.Options.RoomName, 500*time.Millisecond)
 				if errConn != nil {
 					log.Debug(c.redactError(errConn))
 					log.Debug("could not connect to " + serverTry)
@@ -2165,7 +2131,6 @@ func (c *Client) Receive() (err error) {
 				}
 				log.Debugf("local connection established to %s", serverTry)
 				log.Debugf("banner: %s", banner2)
-				// reset to the local port
 				banner = banner2
 				c.setRelayControlRoute(serverTry, "", true)
 				c.ExternalIPConnected = peerIP(serverTry)
@@ -2205,9 +2170,6 @@ func (c *Client) Receive() (err error) {
 }
 
 func (c *Client) transfer() (err error) {
-	// connect to the server
-
-	// quit with c.quit <- true
 	c.quit = make(chan bool)
 	attempt := &transferAttemptState{
 		errc:    make(chan error, 1),
@@ -2217,7 +2179,6 @@ func (c *Client) transfer() (err error) {
 	defer attempt.closeTailcatPending()
 	defer attempt.cancelTailcatSetup()
 
-	// if recipient, initialize with sending pake information
 	log.Debug("ready")
 	if !c.Options.IsSender && !c.lifecycleSnapshot().ChannelSecured {
 		c.pakeInitiator = append([]byte(nil), c.Pake.Bytes()...)
@@ -2234,7 +2195,6 @@ func (c *Client) transfer() (err error) {
 		}
 	}
 
-	// listen for incoming messages and process them
 	for {
 		if e := c.ctxErr(); e != nil {
 			log.Tracef("transfer: %v", e)
@@ -2282,7 +2242,6 @@ func (c *Client) transfer() (err error) {
 		state.Successful = false
 		log.Tracef("SuccessfulTransfer: %v", c.redactError(err))
 	}
-	// purge errors that come from successful transfer
 	if state.Successful {
 		if err != nil {
 			log.Debugf("purging error: %s", c.redactError(err))
@@ -2312,7 +2271,6 @@ func (c *Client) transfer() (err error) {
 			c.FilesToTransfer[c.FilesToTransferCurrentNum].Name,
 		)
 		log.Debugf("pathToFile: %s", pathToFile)
-		// close if not closed already
 		if !c.CurrentFileIsClosed {
 			c.CurrentFile.Close()
 			c.CurrentFileIsClosed = true
@@ -2340,10 +2298,6 @@ func (c *Client) transfer() (err error) {
 	return
 }
 
-// extractReceivedArchives treats TempFile only as an archive-candidate hint.
-// The exact received file is opened through the receive root, and a complete
-// ZIP manifest and size validation must succeed before any member is committed.
-// The received archive remains recoverable if validation or extraction fails.
 func (c *Client) extractReceivedArchives() error {
 	ctx := context.Background()
 	if c.stop != nil && c.stop.ctx != nil {
@@ -2438,7 +2392,6 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 	}
 	c.nextReconnectRoom = senderInfo.NextReconnectRoom
 	c.TotalNumberFolders = senderInfo.TotalNumberFolders
-	// a reconnect offers the file list again, keep what the user already declined
 	declined := make(map[string]bool)
 	for _, fi := range c.FilesToTransfer {
 		if fi.declined {
@@ -2492,13 +2445,7 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 			}
 		}
 	}
-	// check the totalSize does not exceed disk space
-	// usage := diskusage.NewDiskUsage(".")
-	// if usage.Available() < uint64(totalSize) {
-	// 	return true, fmt.Errorf("not enough disk space")
-	// }
 
-	// c.spinner.Stop()
 	action := "Accept"
 	if c.Options.SendingText {
 		action = "Display"
@@ -2582,7 +2529,6 @@ func (c *Client) processSenderInfo(senderInfo SenderInfo) (done bool, err error)
 		}
 	}
 
-	// if no files are to be transferred, then we can end the file transfer process
 	if c.FilesToTransfer == nil {
 		c.updateLifecycle(func(state *transferLifecycle) {
 			state.Successful = true
@@ -2635,7 +2581,6 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 
 	var salt []byte
 	if c.Options.IsSender {
-		// initialize curve based on the recipient's choice
 		c.pakeCurve = string(m.Bytes2)
 		log.Debugf("using curve %s", c.pakeCurve)
 		c.Pake, err = pakekey.Init(
@@ -2650,7 +2595,6 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 			return pakeHandshakeError{err: err}
 		}
 
-		// update the pake
 		c.pakeInitiator = append([]byte(nil), m.Bytes...)
 		err = c.Pake.Update(m.Bytes)
 		if err != nil {
@@ -2658,7 +2602,6 @@ func (c *Client) processMessagePake(m message.Message, attempt *transferAttemptS
 		}
 		c.pakeResponder = append([]byte(nil), c.Pake.Bytes()...)
 
-		// generate salt and send it back to recipient
 		log.Debug("generating salt")
 		salt = make([]byte, pakekey.SaltSize)
 		if _, rerr := rand.Read(salt); rerr != nil {
@@ -2802,8 +2745,9 @@ func (c *Client) openRelayDataChannels(attempt *transferAttemptState, indices []
 			defer wg.Done()
 			server := net.JoinHostPort(relayHost, c.Options.RelayPorts[j])
 			log.Debugf("connecting to %s", server)
-			dataConn, _, _, fast, connErr := tcp.ConnectToTCPServerWithCapabilityContext(
+			dataConn, _, _, fast, connErr := tcp.ConnectToServerWithCapabilityContext(
 				c.stop.ctx,
+				c.transport,
 				server,
 				c.Options.RelayPassword,
 				fmt.Sprintf("%s-%d", c.Options.RoomName, j),
@@ -2910,7 +2854,6 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 		return
 	}
 
-	// Only PAKE setup and confirmation messages may be unencrypted.
 	if m.Type != message.TypePAKE && m.Type != message.TypePAKEConfirm && c.Key == nil {
 		err = fmt.Errorf("unencrypted communication rejected")
 		done = true
@@ -2945,7 +2888,6 @@ func (c *Client) processMessage(payload []byte, attempt *transferAttemptState) (
 	case message.TypeExternalIP:
 		done, err = c.processExternalIP(m)
 	case message.TypeError:
-		// c.spinner.Stop()
 		log.Trace("Peer initiates interruption of my loops and goroutines")
 		c.stop.Cancel()
 		fmt.Print("\r")
@@ -3095,10 +3037,8 @@ func (c *Client) updateIfSenderChannelSecured() (err error) {
 }
 
 func (c *Client) recipientInitializeFile() (err error) {
-	// start initiating the process to receive a new file
 	log.Debugf("working on file %d", c.FilesToTransferCurrentNum)
 
-	// recipient sets the file
 	folderRemote, pathToFile, err := normalizeReceiveFilePath(
 		c.FilesToTransfer[c.FilesToTransferCurrentNum].FolderRemote,
 		c.FilesToTransfer[c.FilesToTransferCurrentNum].Name,
@@ -3124,14 +3064,12 @@ func (c *Client) recipientInitializeFile() (err error) {
 	c.CurrentFile, errOpen = root.OpenFile(
 		pathToFile,
 		os.O_RDWR, 0o666)
-	var truncate bool // default false
+	var truncate bool
 	c.CurrentFileChunkRanges = []int64{}
 	if errOpen == nil {
 		stat, _ := c.CurrentFile.Stat()
 		truncate = stat.Size() != c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
 		if !truncate {
-			// recipient requests the file and chunks (if empty, then should receive all chunks)
-			// TODO: determine the missing chunks
 			c.CurrentFileChunkRanges = utils.MissingChunks(
 				pathToFile,
 				c.FilesToTransfer[c.FilesToTransferCurrentNum].Size,
@@ -3165,7 +3103,6 @@ func (c *Client) recipientInitializeFile() (err error) {
 
 func (c *Client) recipientGetFileReady(finished bool) (err error) {
 	if finished {
-		// TODO: do the last finishing stuff
 		log.Debug("finished")
 		err = message.Send(c.connection(0), c.Key, message.Message{
 			Type: message.TypeFinished,
@@ -3209,7 +3146,6 @@ func (c *Client) recipientGetFileReady(finished bool) (err error) {
 	)
 
 	if !finished {
-		// setup the progressbar
 		c.setBar()
 	}
 
@@ -3252,7 +3188,6 @@ func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int) (err error) 
 			return
 		}
 		log.Debug("creating symlink")
-		// remove symlink if it exists
 		if _, errExists := root.Lstat(pathToFile); errExists == nil {
 			if err = root.Remove(pathToFile); err != nil {
 				return err
@@ -3271,11 +3206,9 @@ func (c *Client) createEmptyFileAndFinish(fileInfo FileInfo, i int) (err error) 
 		}
 		emptyFile.Close()
 	}
-	// setup the progressbar
 	description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[i].Name)
 	if len(c.FilesToTransfer) == 1 {
 		description = c.FilesToTransfer[i].Name
-		// description = ""
 	} else {
 		description = " " + description
 	}
@@ -3358,8 +3291,6 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 	if c.Options.IsSender || !state.FileInfoTransferred || state.RecipientRequested {
 		return
 	}
-	// find the next file to transfer and send that number
-	// if the files are the same size, then look for missing chunks
 	finished := true
 	root, err := c.receiveFilesystem()
 	if err != nil {
@@ -3385,7 +3316,6 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 		destinationExists := errRecipientFile == nil
 		var fileHash []byte
 		if destinationExists && fileInfo.Size > 0 && fileInfo.Symlink == "" && recipientFileInfo.Mode().IsRegular() && recipientFileInfo.Size() == fileInfo.Size {
-			// the file exists, but is same size, so hash it
 			fileHash, err = receiveFileHash(c.clientContext(), destination, c.Options.HashAlgorithm, !c.Options.SendingText)
 			if err != nil {
 				return fmt.Errorf("hash existing destination %q: %w", destination, err)
@@ -3415,8 +3345,6 @@ func (c *Client) updateIfRecipientHasFileInfo() (err error) {
 		if !hashesEqual {
 			log.Debugf("hashed %s to %x using %s", fileInfo.Name, fileHash, c.Options.HashAlgorithm)
 			log.Debugf("hashes are not equal %x != %x", fileHash, fileInfo.Hash)
-			// The croc-stdin- exemption is reserved for validated text transfers,
-			// whose destination names are generated by the receiver.
 			isTextArtifact := c.Options.SendingText && strings.HasPrefix(path.Base(fileInfo.Name), "croc-stdin-")
 			if destinationExists && !isTextArtifact && c.Options.Rename {
 				newName := utils.UnusedFilename(fileInfo.FolderRemote, fileInfo.Name)
@@ -3503,14 +3431,11 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
 			output, _ := termui.Output(os.Stderr)
 			fmt.Fprintf(output, "\nSending (%s)\n", c.transferDirection())
 			c.firstSend = true
-			// if there are empty files, show them as already have been transferred now
 			for i := range c.FilesToTransfer {
 				if c.FilesToTransfer[i].Size == 0 {
-					// setup the progressbar and takedown the progress bar for empty files
 					description := fmt.Sprintf("%-*s", c.longestFilename, c.FilesToTransfer[i].Name)
 					if len(c.FilesToTransfer) == 1 {
 						description = c.FilesToTransfer[i].Name
-						// description = ""
 					}
 
 					c.setProgressBar(c.newProgressBar(1, formatDescription(description), 0))
@@ -3520,7 +3445,6 @@ func (c *Client) updateState(attempt *transferAttemptState) (err error) {
 		}
 		c.updateLifecycle(func(state *transferLifecycle) { state.FileTransferred = true })
 		c.markTransferStarted()
-		// setup the progressbar
 		c.setBar()
 		c.TotalSent = 0
 		c.CurrentFileIsClosed = false
@@ -3624,7 +3548,6 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 			return
 		}
 
-		// get position
 		position := binary.LittleEndian.Uint64(data[:8])
 		fileSize := c.FilesToTransfer[c.FilesToTransferCurrentNum].Size
 		if err = chunkFits(fileSize, position, len(data)-8); err != nil {
@@ -3660,8 +3583,6 @@ func (c *Client) receiveData(i int, dataConn *comm.Comm, attempt *transferAttemp
 		receiveFile := c.CurrentFile
 		c.receiveMutex.Unlock()
 
-		// os.File supports concurrent WriteAt calls. Keep disk I/O outside the
-		// state lock so all relay connections can write in parallel.
 		_, err = receiveFile.WriteAt(data[8:], positionInt64)
 		if err != nil {
 			attempt.report(err)
@@ -3829,31 +3750,26 @@ func (c *Client) sendData(i int, dataConn *comm.Comm, fread *os.File, queue *req
 	}
 }
 
-// isExecutableInPath checks for the availability of an executable
 func isExecutableInPath(executableName string) bool {
 	_, err := exec.LookPath(executableName)
 	return err == nil
 }
 
-// copyToClipboard tries to send the code to the operating system clipboard
 func copyToClipboard(str string, quiet bool, extendedClipboard bool) bool {
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
-	// Windows should always have clip.exe in PATH by default
 	case "windows":
 		cmd = exec.Command("clip")
-	// MacOS uses pbcopy
 	case "darwin":
 		cmd = exec.Command("pbcopy")
-	// These Unix-like systems are likely using Xorg(with xclip or xsel) or Wayland(with wl-copy or waycopy)
 	case "linux", "android", "hurd", "freebsd", "openbsd", "netbsd", "dragonfly", "solaris", "illumos", "plan9":
-		if os.Getenv("XDG_SESSION_TYPE") == "wayland" { // Wayland running
+		if os.Getenv("XDG_SESSION_TYPE") == "wayland" {
 			if isExecutableInPath("wl-copy") {
 				cmd = exec.Command("wl-copy")
 			} else if isExecutableInPath("waycopy") {
 				cmd = exec.Command("waycopy")
 			}
-		} else if os.Getenv("XDG_SESSION_TYPE") == "x11" || os.Getenv("XDG_SESSION_TYPE") == "xorg" { // Xorg running
+		} else if os.Getenv("XDG_SESSION_TYPE") == "x11" || os.Getenv("XDG_SESSION_TYPE") == "xorg" {
 			if isExecutableInPath("xclip") {
 				cmd = exec.Command("xclip", "-selection", "clipboard")
 			} else if isExecutableInPath("xsel") {
@@ -3865,11 +3781,9 @@ func copyToClipboard(str string, quiet bool, extendedClipboard bool) bool {
 	default:
 		return false
 	}
-	// Nothing has been found
 	if cmd == nil {
 		return false
 	}
-	// Sending stdin into the available clipboard program
 	cmd.Stdin = bytes.NewReader([]byte(str))
 	if err := cmd.Run(); err != nil {
 		log.Debugf("error copying to clipboard: %v", err)
@@ -3886,7 +3800,6 @@ func copyToClipboard(str string, quiet bool, extendedClipboard bool) bool {
 	return true
 }
 
-// CopyToClipboard copies a croc share value using the platform clipboard helper.
 func CopyToClipboard(value string, quiet bool, extended bool) {
 	copyToClipboard(value, quiet, extended)
 }

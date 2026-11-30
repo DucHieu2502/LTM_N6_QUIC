@@ -8,6 +8,7 @@ import (
 	"sync"
 
 	log "github.com/schollz/croc/v11/src/logger"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 // stop manages graceful shutdown of the TCP server
@@ -16,8 +17,8 @@ type stop struct {
 	cancel     context.CancelFunc
 	cancelOnce sync.Once
 	// Track connections
-	serverMu sync.RWMutex
-	server   net.Listener
+	serverMu sync.Mutex
+	server   transport.Listener
 	wg       sync.WaitGroup
 	gui      bool
 }
@@ -41,15 +42,15 @@ func (s *stop) Cancel() {
 	})
 }
 
-func (s *stop) setServer(server net.Listener) {
+func (s *stop) setServer(l transport.Listener) {
 	s.serverMu.Lock()
-	s.server = server
-	s.serverMu.Unlock()
+	defer s.serverMu.Unlock()
+	s.server = l
 }
 
-func (s *stop) getServer() net.Listener {
-	s.serverMu.RLock()
-	defer s.serverMu.RUnlock()
+func (s *stop) getServer() transport.Listener {
+	s.serverMu.Lock()
+	defer s.serverMu.Unlock()
 	return s.server
 }
 

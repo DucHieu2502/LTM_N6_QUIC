@@ -3,11 +3,11 @@ package croc
 import (
 	"context"
 	"errors"
-	"net"
 	"sync"
 
 	log "github.com/schollz/croc/v11/src/logger"
 	"github.com/schollz/croc/v11/src/tailcattransport"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 // tailcatDataTransport keeps Tailcat construction behind a client-owned seam.
@@ -78,7 +78,7 @@ func (c *Client) dataTransport() tailcatDataTransport {
 }
 
 type tailcatDataBundle struct {
-	connections []net.Conn
+	connections []transport.Conn
 	stats       func() tailcattransport.BundleStats
 	cleanup     func() error
 	closeOnce   sync.Once
@@ -90,7 +90,7 @@ func newTailcatBundle(bundle *tailcattransport.Bundle) *tailcatDataBundle {
 		return nil
 	}
 	return &tailcatDataBundle{
-		connections: bundle.Connections(),
+		connections: transport.WrapNetConns(bundle.Connections()),
 		stats:       bundle.Stats,
 		cleanup:     bundle.Close,
 	}

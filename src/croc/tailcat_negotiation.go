@@ -214,7 +214,7 @@ func (c *Client) pakeFeatures() []string {
 		return features
 	}
 	features = append(features, tailcatFeature)
-	if c.Options.IsSender && c.Options.Transport == TransportDERP {
+	if c.Options.IsSender && (c.Options.Transport == TransportDERP || c.autoTailcatEligible()) {
 		features = append(features, tailcatRequiredFeature)
 	}
 	return features

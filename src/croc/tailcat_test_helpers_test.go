@@ -9,6 +9,7 @@ import (
 
 	"github.com/schollz/croc/v11/src/comm"
 	"github.com/schollz/croc/v11/src/tailcattransport"
+	"github.com/schollz/croc/v11/src/transport"
 )
 
 type fakeTailcatTransport struct {
@@ -48,12 +49,14 @@ func newTailcatTestAttempt(control *comm.Comm) *transferAttemptState {
 }
 
 func newPipeDataBundles(streams int) (sender, receiver *tailcatDataBundle) {
-	senderConnections := make([]net.Conn, streams)
-	receiverConnections := make([]net.Conn, streams)
+	senderConnections := make([]transport.Conn, streams)
+	receiverConnections := make([]transport.Conn, streams)
 	for i := range streams {
-		senderConnections[i], receiverConnections[i] = net.Pipe()
+		c1, c2 := net.Pipe()
+		senderConnections[i] = transport.WrapNetConn(c1)
+		receiverConnections[i] = transport.WrapNetConn(c2)
 	}
-	newBundle := func(connections []net.Conn) *tailcatDataBundle {
+	newBundle := func(connections []transport.Conn) *tailcatDataBundle {
 		return &tailcatDataBundle{
 			connections: connections,
 			stats: func() tailcattransport.BundleStats {
